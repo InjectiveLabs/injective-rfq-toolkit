@@ -24,9 +24,11 @@ from rfq_test.proto.injective_rfq_rpc_pb2 import (
     MakerChallenge,
     MakerStreamResponse,
     MakerStreamStreamingRequest,
+    QuoteBatchResult,
     RFQExpiryType as PbRFQExpiryType,
     RFQSettlementMakerUpdate as PbRFQSettlementMakerUpdate,
     RFQSettlementQuote as PbRFQSettlementQuote,
+    StreamError as PbStreamError,
     TakerAuthResult,
     TakerChallenge,
     TakerStreamResponse,
@@ -337,6 +339,59 @@ async def test_maker_stream_answers_auth_challenge():
     assert sent.message_type == "auth"
     assert sent.auth.evm_chain_id == 1439
     assert sent.auth.signature == "0xsig"
+
+
+@pytest.mark.asyncio
+async def test_maker_stream_sends_quote_batch_and_reads_batch_ack():
+    challenge = MakerChallenge(nonce="0x" + "22" * 32, evm_chain_id=1439, expires_at=1, max_quote_batch=2)
+    batch_ack = MakerStreamResponse(
+        message_type="quote_ack_batch",
+        quote_results=[
+            QuoteBatchResult(rfq_id=1, status="success", taker="inj1taker", unique_rfq_id="inj1taker:1"),
+            QuoteBatchResult(
+                rfq_id=2,
+                status="error",
+                taker="inj1taker",
+                unique_rfq_id="inj1taker:2",
+                error=PbStreamError(code="invalid_quote", message_="quote expired", rfq_id=2),
+            ),
+        ],
+    )
+    fake_ws = SimpleNamespace(
+        recv=AsyncMock(
+            side_effect=[
+                encode_grpc_message(MakerStreamResponse(message_type="challenge", challenge=challenge)),
+                encode_grpc_message(batch_ack),
+                asyncio.CancelledError(),
+            ]
+        ),
+        send=AsyncMock(),
+    )
+    client = MakerStreamClient("wss://example.test/injective_rfq_rpc.InjectiveRfqRPC")
+    client._connected = True
+    client._ws = fake_ws
+    quotes = [{"rfq_id": rfq_id, "direction": "long", "price": "100", "evm_chain_id": 1439} for rfq_id in (1, 2)]
+
+    with pytest.raises(ValueError, match="did not advertise"):
+        await client.send_quote_batch(quotes)
+
+    await client._receive_loop()
+    assert client.max_quote_batch == 2
+    assert await client.get_next_event() == ("challenge", challenge)
+
+    with pytest.raises(ValueError, match="exceeds max_quote_batch=2"):
+        await client.send_quote_batch(quotes * 2)
+
+    results = await client.send_quote_batch(quotes, wait_for_response=True)
+
+    sent = decode_grpc_message(fake_ws.send.await_args.args[0], MakerStreamStreamingRequest)
+    assert sent.message_type == "quote_batch"
+    assert [quote.rfq_id for quote in sent.quotes] == [1, 2]
+    assert not sent.HasField("quote")
+    assert [result["status"] for result in results] == ["success", "error"]
+    assert results[1]["error_code"] == "invalid_quote"
+    assert results[1]["error"] == "quote expired"
+    assert results[0]["unique_rfq_id"] == "inj1taker:1"
 
 
 @pytest.mark.asyncio
