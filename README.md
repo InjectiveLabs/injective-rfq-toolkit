@@ -285,10 +285,12 @@ async with MakerStreamClient(ws_url, maker_address=maker, auth_private_key=key,
                              auth_evm_chain_id=1439, auth_contract_address=contract) as mm:
     ...  # sign each quote exactly as for send_quote
     if mm.max_quote_batch:                       # set when the challenge arrives; 0 = not enabled for this maker
-        results = await mm.send_quote_batch(quotes[: mm.max_quote_batch], wait_for_response=True)
-        for result in results:                   # one result per quote, in the order sent
-            if result["status"] != "success":
-                print(result["rfq_id"], result["error_code"], result["error"])
+        for start in range(0, len(quotes), mm.max_quote_batch):
+            batch = quotes[start : start + mm.max_quote_batch]
+            results = await mm.send_quote_batch(batch, wait_for_response=True)
+            for result in results:               # one result per quote, in the order sent
+                if result["status"] != "success":   # "error", or "no_response" on timeout
+                    print(result["rfq_id"], result["status"], result["error_code"], result["error"])
     else:
         for quote in quotes:
             await mm.send_quote(quote)
@@ -298,7 +300,7 @@ Rules:
 - **Opt-in per message.** Single `quote` messages keep working unchanged and can be mixed with batches on the same stream.
 - **Check the challenge first.** The `MakerChallenge` carries `max_quote_batch` when batching is enabled for your maker address. Absent or `0` means it is not: do not send `quote_batch`. Read the limit from the challenge on every connect instead of hard-coding it.
 - **Nothing changes per quote.** Each quote in the batch is a normal `RFQQuoteType`, signed on its own with EIP-712 v2. There is no batch signature. Quotes in one batch may answer different RFQs, markets and takers.
-- **One `quote_ack_batch` per batch**, with one `QuoteBatchResult` per quote in the order sent: `rfq_id`, `status` (`success` / `error`), `taker`, `unique_rfq_id`, and `error{code, message_}` when it failed. Quotes succeed or fail independently, so always read every result.
+- **One `quote_ack_batch` per batch**, with one `QuoteBatchResult` per quote in the order sent: `rfq_id`, `status` (`success` / `error`), `taker`, `unique_rfq_id`, and `error{code, message_}` when it failed. Quotes succeed or fail independently, so always read every result. `send_quote_batch(..., wait_for_response=True)` matches the ACK to the batch by its `rfq_id`s and reports `status="no_response"` for every quote when none arrives in time.
 - **Later events are per quote**, same as today: `quote_update` and `settlement_update` do not know about batches.
 - **Rate limits count quotes, not messages.** A batch of 10 spends 10 from the maker quote limit, and the whole batch is refused when it does not fit.
 

@@ -18,6 +18,7 @@ from rfq_test.clients.websocket import (
     decode_grpc_message,
     encode_grpc_message,
 )
+from rfq_test.exceptions import IndexerValidationError
 from rfq_test.factories.request import RequestFactory
 from rfq_test.proto.injective_rfq_rpc_pb2 import (
     ConditionalOrderResponseType as PbConditionalOrderResponseType,
@@ -392,6 +393,54 @@ async def test_maker_stream_sends_quote_batch_and_reads_batch_ack():
     assert results[1]["error_code"] == "invalid_quote"
     assert results[1]["error"] == "quote expired"
     assert results[0]["unique_rfq_id"] == "inj1taker:1"
+
+
+@pytest.mark.asyncio
+async def test_quote_batch_wait_skips_other_batches_and_unrelated_errors():
+    client = MakerStreamClient("wss://example.test/injective_rfq_rpc.InjectiveRfqRPC")
+    client._ws = SimpleNamespace(send=AsyncMock())
+    client._connected = True
+    client.max_quote_batch = 8
+    other_ack = [QuoteBatchResult(rfq_id=7, status="success"), QuoteBatchResult(rfq_id=8, status="success")]
+    other_error = PbStreamError(code="invalid_quote", message_="quote expired", rfq_id=9)
+    own_ack = [QuoteBatchResult(rfq_id=1, status="success"), QuoteBatchResult(status="error")]
+    for event in (("quote_ack_batch", other_ack), ("error", other_error), ("quote_ack_batch", own_ack)):
+        await client._message_queue.put(event)
+    quotes = [{"rfq_id": rfq_id, "direction": "long", "price": "100"} for rfq_id in (1, 2)]
+
+    results = await client.send_quote_batch(quotes, wait_for_response=True)
+
+    assert [(result["rfq_id"], result["status"]) for result in results] == [(1, "success"), (0, "error")]
+    assert await client.get_next_event() == ("quote_ack_batch", other_ack)
+    assert await client.get_next_event() == ("error", other_error)
+
+
+@pytest.mark.asyncio
+async def test_quote_batch_wait_reports_no_response_and_whole_batch_refusal():
+    client = MakerStreamClient("wss://example.test/injective_rfq_rpc.InjectiveRfqRPC")
+    client._ws = SimpleNamespace(send=AsyncMock())
+    client._connected = True
+    client.max_quote_batch = 8
+    quotes = [{"rfq_id": rfq_id, "direction": "long", "price": "100"} for rfq_id in (1, 2)]
+
+    results = await client.send_quote_batch(quotes, wait_for_response=True, response_timeout=0.05)
+
+    assert [(result["rfq_id"], result["status"]) for result in results] == [(1, "no_response"), (2, "no_response")]
+
+    await client._message_queue.put(("error", PbStreamError(code="batch_too_large", message_="quote batch exceeds 4 quotes")))
+    with pytest.raises(IndexerValidationError, match="batch_too_large"):
+        await client.send_quote_batch(quotes, wait_for_response=True)
+
+
+@pytest.mark.asyncio
+async def test_maker_stream_connect_forgets_previous_quote_batch_limit():
+    client = MakerStreamClient("wss://example.test/injective_rfq_rpc.InjectiveRfqRPC")
+    client.max_quote_batch = 64
+
+    with patch("rfq_test.clients.websocket.BaseStreamClient.connect", new=AsyncMock()):
+        await client.connect()
+
+    assert client.max_quote_batch == 0
 
 
 @pytest.mark.asyncio

@@ -76,6 +76,21 @@ def _format_stream_error(err) -> str:
     return " ".join(parts)
 
 
+# Error codes the indexer answers a whole quote_batch message with.
+QUOTE_BATCH_REFUSAL_CODES = frozenset({"unknown_message_type", "invalid_batch", "batch_too_large"})
+
+
+def _is_ack_for_batch(results, rfq_ids: list[int]) -> bool:
+    """Whether a quote_ack_batch answers the batch sent with these rfq_ids.
+
+    Results come one per quote in the order sent. A result has rfq_id 0 only
+    when the server could not read that quote.
+    """
+    return len(results) == len(rfq_ids) and all(
+        result.rfq_id in (rfq_id, 0) for result, rfq_id in zip(results, rfq_ids)
+    )
+
+
 def encode_grpc_message(message) -> bytes:
     """Encode a protobuf message with gRPC-web framing.
     
@@ -883,6 +898,9 @@ class MakerStreamClient(BaseStreamClient):
 
     async def connect(self) -> None:
         """Connect to MakerStream and optional CometBFT settlement stream."""
+        # The limit belongs to one connection: batching stays off until this
+        # connection's challenge advertises it.
+        self.max_quote_batch = 0
         await super().connect()
         self._start_chain_settlement_stream()
 
@@ -1169,7 +1187,11 @@ class MakerStreamClient(BaseStreamClient):
             response_timeout: Timeout for waiting for response
 
         Returns:
-            One dict per quote if wait_for_response=True, None otherwise
+            One dict per quote, in the order sent, if wait_for_response=True;
+            None otherwise. `status` is `success` or `error` as reported by
+            the server, or `no_response` for every quote when no ACK for this
+            batch arrived in time. Always check it: an unanswered batch is
+            not a successful one.
 
         Raises:
             ValueError: If the batch is empty, batching is not enabled, or the
@@ -1194,7 +1216,8 @@ class MakerStreamClient(BaseStreamClient):
         await self._send_raw(encode_grpc_message(msg))
 
         if wait_for_response:
-            return await self._wait_for_quote_batch_response(response_timeout)
+            rfq_ids = [quote.rfq_id for quote in msg.quotes]
+            return await self._wait_for_quote_batch_response(rfq_ids, response_timeout)
         return None
 
     def _build_quote(self, quote_data: dict) -> RFQQuoteType:
@@ -1244,8 +1267,15 @@ class MakerStreamClient(BaseStreamClient):
 
         return RFQQuoteType(**quote_kwargs)
 
-    async def _wait_for_quote_batch_response(self, timeout: float) -> list[dict]:
-        """Wait for the quote_ack_batch (or a whole-message error) of a batch."""
+    async def _wait_for_quote_batch_response(self, rfq_ids: list[int], timeout: float) -> list[dict]:
+        """Wait for the quote_ack_batch of the batch that carried rfq_ids.
+
+        The protocol has no batch id, so the ACK is recognised by its results:
+        one per quote, in the order sent, with the same rfq_id. ACKs of other
+        batches and unrelated stream errors stay queued for their own reader.
+        A whole-message refusal carries no rfq_id, so with several batches in
+        flight it cannot be tied to one of them.
+        """
         start = time.monotonic()
         while (remaining := timeout - (time.monotonic() - start)) > 0:
             try:
@@ -1253,10 +1283,10 @@ class MakerStreamClient(BaseStreamClient):
             except asyncio.TimeoutError:
                 break
 
-            if msg_type == "quote_ack_batch":
+            if msg_type == "quote_ack_batch" and _is_ack_for_batch(data, rfq_ids):
                 return [self._quote_batch_result_to_dict(result) for result in data]
 
-            if msg_type == "error":
+            if msg_type == "error" and data.code in QUOTE_BATCH_REFUSAL_CODES:
                 error_msg = _format_stream_error(data)
                 logger.warning(f"Quote batch error received: {error_msg}")
                 raise IndexerValidationError(error_msg)
@@ -1265,7 +1295,10 @@ class MakerStreamClient(BaseStreamClient):
             await asyncio.sleep(0.01)
 
         logger.warning(f"No response received for quote batch within {timeout}s (no ACK, no error)")
-        return []
+        return [
+            {"rfq_id": rfq_id, "unique_rfq_id": "", "status": "no_response", "taker": "", "error_code": "", "error": ""}
+            for rfq_id in rfq_ids
+        ]
 
     def _quote_batch_result_to_dict(self, result) -> dict:
         """Convert one QuoteBatchResult to a dict."""
