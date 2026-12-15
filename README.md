@@ -311,7 +311,7 @@ What comes back when a batch is refused:
 | More quotes than `max_quote_batch` | `error` with code `batch_too_large` |
 | Quote queue full, or rate limit hit | `quote_ack_batch` where every result is `status="error"`, code `too_many_requests` |
 
-Wire format and a standalone example: [PYTHON_BUILDING_GUIDE.md § Quote Batching](PYTHON_BUILDING_GUIDE.md#quote-batching-quote_batch).
+Wire format and a standalone example: [PYTHON_BUILDING_GUIDE.md § Quote Batching](PYTHON_BUILDING_GUIDE.md#quote-batching-quote_batch). Working bots that batch when the server allows it and fall back to single quotes otherwise: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
 
 ### Conditional orders (TP/SL)
 

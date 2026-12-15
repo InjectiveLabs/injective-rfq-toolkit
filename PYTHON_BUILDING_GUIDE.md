@@ -703,7 +703,7 @@ for result in response.quote_results:
         log.warning("RFQ#%s rejected: %s %s", result.rfq_id, result.error.code, result.error.message_)
 ```
 
-With the `rfq_test` package the same thing is `MakerStreamClient.max_quote_batch` and `await client.send_quote_batch(quotes, wait_for_response=True)`. The Go stubs in `examples/go-mm/proto` expose the same fields (`Quotes`, `QuoteResults`, `MaxQuoteBatch`).
+With the `rfq_test` package the same thing is `MakerStreamClient.max_quote_batch` and `await client.send_quote_batch(quotes, wait_for_response=True)`. The same flow in other languages: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
 
 ---
 
