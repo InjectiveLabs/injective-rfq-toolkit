@@ -12,8 +12,11 @@
  * 1. MM connects to gRPC MakerStream with maker metadata
  * 2. MM receives RFQ requests from the stream
  * 3. MM builds and signs quotes (v2 EIP-712, see signQuoteV2 in eip712.ts)
- * 4. MM sends quotes back via the same stream with sign_mode="v2"
- * 5. MM receives quote_ack, quote_update, settlement_update events
+ * 4. MM sends quotes back via the same stream with sign_mode="v2": all the
+ *    quotes for a request in one quote_batch message when the challenge
+ *    advertised max_quote_batch, one quote message per quote otherwise
+ * 5. MM receives quote_ack / quote_ack_batch, quote_update, settlement_update
+ *    events
  */
 
 import * as grpc from "@grpc/grpc-js";
@@ -112,7 +115,7 @@ function formatStreamError(e: any): string {
   return parts.join(" ");
 }
 
-function sendQuote(stream: grpc.ClientDuplexStream<any, any>, request: any, price: number) {
+function buildQuote(request: any, price: number) {
   const expiry = Date.now() + 20_000; // 20s validity
   const priceStr = price.toString();
   const makerSubaccountNonce = 0;
@@ -136,7 +139,7 @@ function sendQuote(stream: grpc.ClientDuplexStream<any, any>, request: any, pric
     expiryMs: expiry,
   });
 
-  const quote = {
+  return {
     chain_id: CHAIN_ID, // Cosmos chain ID; mainnet is "injective-1" (not 1776)
     contract_address: CONTRACT_ADDRESS,
     rfq_id: Number(request.rfq_id),
@@ -153,9 +156,29 @@ function sendQuote(stream: grpc.ClientDuplexStream<any, any>, request: any, pric
     evm_chain_id: EVM_CHAIN_ID, // EIP-712 chain ID; mainnet is 1776
     maker_subaccount_nonce: makerSubaccountNonce,
   };
+}
 
-  console.log(`\n📤 Sending quote (price=${price})`);
-  stream.write({ message_type: "quote", quote });
+// Largest quote_batch the server accepts, read from the auth challenge.
+// 0 means batching is not enabled for this maker: send single quotes.
+let maxQuoteBatch = 0;
+
+// Sends the quotes in quote_batch messages of up to maxQuoteBatch quotes each,
+// or one quote message per quote when batching is not enabled. Each quote is
+// signed on its own either way.
+function sendQuotes(stream: grpc.ClientDuplexStream<any, any>, quotes: any[]) {
+  if (maxQuoteBatch === 0 || quotes.length < 2) {
+    for (const quote of quotes) {
+      console.log(`\n📤 Sending quote (price=${quote.price})`);
+      stream.write({ message_type: "quote", quote });
+    }
+    return;
+  }
+
+  for (let i = 0; i < quotes.length; i += maxQuoteBatch) {
+    const batch = quotes.slice(i, i + maxQuoteBatch);
+    console.log(`\n📤 Sending quote batch (${batch.length} quotes)`);
+    stream.write({ message_type: "quote_batch", quotes: batch });
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -204,6 +227,8 @@ function main() {
       console.log(`\n🔒 RFQ auth challenge nonce: ${cha.nonce}`);
       console.log(`🔒 RFQ auth challenge expires at: ${cha.expires_at}`);
       console.log(`🔒 RFQ auth challenge chain ID: ${cha.evm_chain_id}`);
+      maxQuoteBatch = Number(cha.max_quote_batch ?? 0);
+      console.log(`📦 Max quotes per quote_batch: ${maxQuoteBatch} (0 = batching not enabled)`);
       console.log("🔐 Signing and sending auth response...");
 
       const signature = signMakerChallengeV2({
@@ -231,8 +256,17 @@ function main() {
 
       // Demo pricing ladder
       const prices = [1.3, 1.4, 1.5];
-      for (const p of prices) {
-        sendQuote(stream, req, p);
+      sendQuotes(stream, prices.map((p) => buildQuote(req, p)));
+    } else if (msgType === "quote_ack_batch") {
+      // One result per quote, in the order sent. Quotes pass or fail on their own.
+      for (const r of response.quote_results || []) {
+        if (r.status !== "success") {
+          console.error(
+            `❌ Quote batch result: rfq_id=${r.rfq_id} status=${r.status} ${r.error?.code}: ${r.error?.message_}`
+          );
+          continue;
+        }
+        console.log(`📬 Quote batch result: rfq_id=${r.rfq_id} status=${r.status}`);
       }
     } else if (msgType === "quote_ack") {
       const ack = response.quote_ack;

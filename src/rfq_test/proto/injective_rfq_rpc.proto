@@ -585,12 +585,15 @@ message TakerAuthResult {
 }
 // Message sent by maker in bidirectional stream
 message MakerStreamStreamingRequest {
-  // Type: 'quote', 'ping', 'auth'
+  // Type: 'quote', 'quote_batch', 'ping', 'auth'
   string message_type = 1;
   // Quote to submit
   RFQQuoteType quote = 2;
   // Auth response to a stream challenge
   MakerAuth auth = 3;
+  // Quotes to submit together, for message_type 'quote_batch'. Only sent when
+  // the challenge advertised max_quote_batch
+  repeated RFQQuoteType quotes = 4;
 }
 // Maker response to a stream auth challenge, signed with EIP-712 v2
 message MakerAuth {
@@ -601,8 +604,8 @@ message MakerAuth {
 }
 
 message MakerStreamResponse {
-  // Type: 'request', 'quote_ack', 'quote_update', 'settlement_update', 'error',
-  // 'pong', 'challenge'
+  // Type: 'request', 'quote_ack', 'quote_ack_batch', 'quote_update',
+  // 'settlement_update', 'error', 'pong', 'challenge'
   string message_type = 1;
   // RFQ request from taker
   RFQRequestType request = 2;
@@ -616,6 +619,9 @@ message MakerStreamResponse {
   RFQSettlementMakerUpdate settlement = 6;
   // Auth challenge issued before the stream loop begins
   MakerChallenge challenge = 7;
+  // Per-quote results for message_type 'quote_ack_batch', in the same order as
+  // the submitted batch
+  repeated QuoteBatchResult quote_results = 8;
 }
 message QuoteStreamAck {
   // RFQ ID
@@ -695,4 +701,21 @@ message MakerChallenge {
   uint64 evm_chain_id = 2;
   // Unix milliseconds after which the challenge is no longer accepted
   sint64 expires_at = 3;
+  // Largest quote_batch the server accepts on this stream. Absent or 0 means
+  // batching is not enabled for this maker and quote_batch must not be sent
+  uint32 max_quote_batch = 4;
+}
+// Outcome of one quote within a quote_batch submission
+message QuoteBatchResult {
+  // RFQ ID
+  uint64 rfq_id = 1;
+  // Status of the quote: 'success' or 'error'
+  string status = 2;
+  // Taker address
+  string taker = 3;
+  // Identity of the request this quote answers, the taker address and rfq_id
+  // joined as taker:rfq_id
+  string unique_rfq_id = 4;
+  // Error for this quote when status is 'error'
+  StreamError error = 5;
 }

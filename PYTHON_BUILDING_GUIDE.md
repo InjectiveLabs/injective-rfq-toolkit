@@ -421,6 +421,7 @@ message MakerChallenge {
   string nonce         = 1;    // hex-encoded 32 bytes
   uint64 evm_chain_id  = 2;
   sint64 expires_at    = 3;    // unix milliseconds
+  uint32 max_quote_batch = 4;  // set when quote batching is enabled for this maker
 }
 
 // maker → indexer, sent once in response to MakerChallenge
@@ -601,6 +602,7 @@ Append `/TakerStream` or `/MakerStream` to the base URL.
 - **Settlement update scope:** `settlement_update` events are sent when the taker accepts and settlement is attempted, with the trade result or failure. They are scoped to settlements that include at least one quote from `maker_address`, whether that specific quote was executed or not.
 - **Quote status meaning:** In `quote_update`, `status="accepted"` means the quote was used; `status="rejected"` means it was considered but not used.
 - **Executed fields:** In `quote_update`, `executed_quantity` and `executed_margin` are the actually filled amount and margin for that quote.
+- **Send many quotes at once:** When the challenge advertises `max_quote_batch`, several quotes can go in one `quote_batch` message. See [Quote Batching](#quote-batching-quote_batch).
 - **Send:** Quotes as `RFQQuoteType` with fields: `chain_id` (Cosmos string), `contract_address`, `market_id`, `rfq_id`, `taker_direction`, `margin`, `quantity`, `price`, `expiry`, `maker`, `taker`, `signature`, `sign_mode`, and `evm_chain_id` (EIP-712 numeric chain ID)
 
 ### Proto Field Order (Quote)
@@ -625,6 +627,83 @@ The indexer expects a specific field order for `RFQQuoteType`. If you encode in 
 | 20 | min_fill_quantity | string | optional — included in v2 digest as `"0"` if absent |
 | 23 | **sign_mode** | string | **Required.** `"v2"` for everything this client signs. Omitted or empty values are rejected. |
 | 24 | **evm_chain_id** | uint64 | **Required when `sign_mode="v2"`.** Same value embedded in the EIP-712 domain separator (`1439` testnet, `1776` mainnet). |
+
+### Quote Batching (`quote_batch`)
+
+Instead of one stream message per quote, a maker can put several quotes in one message. Use it when you answer many RFQs at the same moment. It is optional: single `quote` messages keep working and both can be used on the same stream.
+
+**1. Check that it is enabled for you.** The `MakerChallenge` (first message after connect) carries `max_quote_batch` when batching is enabled for your maker address. Absent or `0` means it is not enabled, and `quote_batch` must not be sent. Read the value on every connect; do not hard-code it.
+
+**2. Send.** Build and sign every quote exactly as for a single quote (each one has its own EIP-712 v2 signature; there is no batch signature), then send them together:
+
+```
+message MakerStreamStreamingRequest {
+  string   message_type          = 1;   // "quote_batch"
+  RFQQuoteType quote             = 2;   // leave unset for a batch
+  MakerAuth    auth              = 3;
+  repeated RFQQuoteType quotes   = 4;   // 1..max_quote_batch quotes
+}
+```
+
+Quotes in one batch may answer different RFQs, markets and takers.
+
+**3. Read the answer.** The indexer replies with one message of type `quote_ack_batch`:
+
+```
+message MakerStreamResponse {
+  string message_type                      = 1;   // "quote_ack_batch"
+  ...
+  repeated QuoteBatchResult quote_results  = 8;   // one per quote, same order as sent
+}
+
+message QuoteBatchResult {
+  uint64      rfq_id        = 1;
+  string      status        = 2;   // "success" or "error"
+  string      taker         = 3;
+  string      unique_rfq_id = 4;   // taker:rfq_id
+  StreamError error         = 5;   // set when status is "error"
+}
+```
+
+Quotes succeed or fail independently, so one batch can contain both. `status="success"` means the same as a single `quote_ack`: the indexer accepted and routed the quote. `quote_update` and `settlement_update` arrive later per quote, unchanged.
+
+**4. Handle refusals.**
+
+| Situation | Response |
+|-----------|----------|
+| Batching not enabled for this maker | `error`, code `unknown_message_type` |
+| Empty batch | `error`, code `invalid_batch` |
+| More quotes than `max_quote_batch` | `error`, code `batch_too_large` |
+| Quote queue full, or rate limit hit | `quote_ack_batch` where every result has `status="error"` and code `too_many_requests` |
+
+Rate limits count quotes, not messages: a batch of 10 spends 10 from the maker quote limit, and the whole batch is refused when it does not fit.
+
+**Standalone example** (generated stubs, any transport):
+
+```python
+max_quote_batch = 0
+
+# on the challenge message
+max_quote_batch = response.challenge.max_quote_batch      # 0 when batching is off
+
+# when several signed quotes are ready
+if max_quote_batch and len(quotes) > 1:
+    for start in range(0, len(quotes), max_quote_batch):
+        send(MakerStreamStreamingRequest(
+            message_type="quote_batch",
+            quotes=quotes[start:start + max_quote_batch],
+        ))
+else:
+    for quote in quotes:
+        send(MakerStreamStreamingRequest(message_type="quote", quote=quote))
+
+# on a quote_ack_batch message
+for result in response.quote_results:
+    if result.status != "success":
+        log.warning("RFQ#%s rejected: %s %s", result.rfq_id, result.error.code, result.error.message_)
+```
+
+With the `rfq_test` package the same thing is `MakerStreamClient.max_quote_batch` and `await client.send_quote_batch(quotes, wait_for_response=True)`. The same flow in other languages: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
 
 ---
 
@@ -994,6 +1073,7 @@ if code != 0:
 | **Indexer** | `request_address` header for TakerStream; `maker_address` + optional subscription headers for MakerStream; `"long"`/`"short"` strings | Use numeric direction; omit required headers |
 | **Contract** | FPDecimal strings; worst_price within 10% of mark; prices quantized to `min_price_tick_size` before signing; check `tx_response.code` | Use 1e6 integers; ignore tick sizes; sign then quantize; assume tx success from hash only |
 | **Errors** | Check `code == 0`; read `rawLog` on failure; treat signing-mode validation errors as missing or unsupported `sign_mode` in your client | Assume success from tx hash |
+| **Quote batching** | Read `max_quote_batch` from the challenge; send up to that many quotes in one `quote_batch`; read every result in `quote_ack_batch` | Send `quote_batch` when the challenge did not advertise it; assume the whole batch succeeded |
 | **Timing** | Measure ACK, collection, quote TTL, confirmation, and expiry-vs-block deltas | Guess why a bad quote filled without comparing expiry timestamps to block time |
 | **Conditional Orders** | Use `sign_conditional_order_v2`; `margin="0"` for reduce-only; track `epoch` / `lane_version`; pass `sign_mode="v2"` + `evm_chain_id` (default) on TakerStream + REST; sign the same `unfilled_action` you send on the wire | Flat trigger fields; non-zero margin; reuse stale `epoch`/`lane_version` after cancel; mismatch `unfilled_action` between sign and send |
 

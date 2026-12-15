@@ -56,6 +56,7 @@ tests/                       # pytest suite — smoke / functional / contract / 
 | Capability | Where it lives | Notes |
 |---|---|---|
 | **MakerStream WS subscribe + auth handshake** | `clients.websocket.MakerStreamClient` | Auto-signs `MakerChallenge` when given `auth_private_key` + `auth_evm_chain_id` + `auth_contract_address` |
+| **Quote batching (many quotes in one message)** | `clients.websocket.MakerStreamClient.send_quote_batch` | `quote_batch` in, one `quote_ack_batch` with a result per quote out; limit comes from `max_quote_batch` in the challenge |
 | **TakerStream WS request + ACK + quote collection** | `clients.websocket.TakerStreamClient` | `send_request`, `wait_for_ack`, `collect_quotes`, `send_conditional_order` |
 | **Quote signing (EIP-712 v2)** | `crypto.eip712.sign_quote_v2` | 16-field digest including `evmChainId` first; byte-compatible with the Rust contract |
 | **Conditional-order signing (TP/SL)** | `crypto.eip712.sign_conditional_order_v2` | 19-field `SignedTakerIntent` digest; supports both blind and taker-bound paths |
@@ -192,6 +193,7 @@ The RFQ Indexer uses **gRPC-web over WebSocket** with protobuf framing. Two stre
 - **Signing:** **EIP-712 v2** typed-data digest → secp256k1 raw → `0x` + `r ‖ s ‖ v` (v=0/1, **not** 27/28). Custom layout, *not* `eth_signTypedData_v4`. Spec in [`crypto/eip712.py`](src/rfq_test/crypto/eip712.py); recipe in [PYTHON_BUILDING_GUIDE.md § Quote Signing (v2)](PYTHON_BUILDING_GUIDE.md#quote-signing-v2).
 - **Wire-required fields:** every quote and conditional-order create carries `sign_mode="v2"` and `evm_chain_id` (`1439` testnet, `1776` mainnet). Missing or empty values are rejected. Keep `chain_id` as the Cosmos string (`injective-888` / `injective-1`); do not put `1439` or `1776` in `chain_id`.
 - **MakerStream auth handshake:** the first server message after a maker connects is a `MakerChallenge`. Sign the `StreamAuthChallenge` typed-data and reply with `MakerAuth{evm_chain_id, signature}`. `MakerStreamClient` does this for you when you pass `auth_private_key` + `auth_evm_chain_id` + `auth_contract_address`. Standalone implementations in `examples/{python,go,ts}-mm/main-grpc.*`. Full protocol: [PYTHON_BUILDING_GUIDE.md § MakerStream Auth Handshake](PYTHON_BUILDING_GUIDE.md#makerstream-auth-handshake).
+- **Quote batching:** when the `MakerChallenge` advertises `max_quote_batch`, a maker may send up to that many quotes in one `quote_batch` message and gets one `quote_ack_batch` back. See [Quote batching](#quote-batching).
 - **TakerStream auth handshake:** pass `request_address`, `auth_private_key`, and `auth_contract_address` to `TakerStreamClient`. It requests auth v1, signs the chain-independent `TakerStreamAuthChallenge(address taker,bytes32 nonce,uint64 expiresAt)`, replies with `TakerAuth{signature}`, and exposes `authenticated`, `code`, `message`, and the correlating `nonce` through `wait_for_auth_result()`. The private key may belong to the taker or to an authorized Authz grantee. Authentication failure is informational and does not close the stream today, but clients should implement the handshake because that policy may become stricter. Native gRPC references: `examples/ts-retail/main-grpc.ts` and `examples/go-mm/taker-auth/main.go`.
 
 Test only the taker handshake against testnet (this does not submit an RFQ):
@@ -271,6 +273,45 @@ Update event semantics:
 - `quote_ack status="success"` only means the indexer accepted and routed the quote. There is intentionally no later "not accepted" event; if no update arrives before the maker-set `expiry`, treat the quote as not accepted by the taker.
 - `quote_update` arrives for any quote whose `maker` matches `maker_address`. `status="accepted"` means used in settlement; `status="rejected"` means evaluated but not used. `executed_quantity` / `executed_margin` are the actual fill.
 - `settlement_update` arrives when the taker accepts and settlement is attempted, with the trade result or failure. It also arrives whenever a settlement included at least one quote from this maker, even quotes that were not the winning one.
+
+### Quote batching
+
+A maker can send several quotes in one MakerStream message instead of one message per quote. This is the path to use when you answer many RFQs at the same moment: one frame out, one ACK frame back.
+
+> Not to be confused with `examples/taker_multi_quote.py`, where several makers answer the *same* RFQ.
+
+```python
+async with MakerStreamClient(ws_url, maker_address=maker, auth_private_key=key,
+                             auth_evm_chain_id=1439, auth_contract_address=contract) as mm:
+    ...  # sign each quote exactly as for send_quote
+    if mm.max_quote_batch:                       # set when the challenge arrives; 0 = not enabled for this maker
+        results = await mm.send_quote_batch(quotes[: mm.max_quote_batch], wait_for_response=True)
+        for result in results:                   # one result per quote, in the order sent
+            if result["status"] != "success":
+                print(result["rfq_id"], result["error_code"], result["error"])
+    else:
+        for quote in quotes:
+            await mm.send_quote(quote)
+```
+
+Rules:
+- **Opt-in per message.** Single `quote` messages keep working unchanged and can be mixed with batches on the same stream.
+- **Check the challenge first.** The `MakerChallenge` carries `max_quote_batch` when batching is enabled for your maker address. Absent or `0` means it is not: do not send `quote_batch`. Read the limit from the challenge on every connect instead of hard-coding it.
+- **Nothing changes per quote.** Each quote in the batch is a normal `RFQQuoteType`, signed on its own with EIP-712 v2. There is no batch signature. Quotes in one batch may answer different RFQs, markets and takers.
+- **One `quote_ack_batch` per batch**, with one `QuoteBatchResult` per quote in the order sent: `rfq_id`, `status` (`success` / `error`), `taker`, `unique_rfq_id`, and `error{code, message_}` when it failed. Quotes succeed or fail independently, so always read every result.
+- **Later events are per quote**, same as today: `quote_update` and `settlement_update` do not know about batches.
+- **Rate limits count quotes, not messages.** A batch of 10 spends 10 from the maker quote limit, and the whole batch is refused when it does not fit.
+
+What comes back when a batch is refused:
+
+| Situation | Response |
+|---|---|
+| Batching not enabled for this maker | `error` with code `unknown_message_type` |
+| Empty batch | `error` with code `invalid_batch` |
+| More quotes than `max_quote_batch` | `error` with code `batch_too_large` |
+| Quote queue full, or rate limit hit | `quote_ack_batch` where every result is `status="error"`, code `too_many_requests` |
+
+Wire format and a standalone example: [PYTHON_BUILDING_GUIDE.md § Quote Batching](PYTHON_BUILDING_GUIDE.md#quote-batching-quote_batch). Working bots that batch when the server allows it and fall back to single quotes otherwise: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
 
 ### Conditional orders (TP/SL)
 

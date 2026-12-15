@@ -879,6 +879,7 @@ class MakerStreamClient(BaseStreamClient):
         self._settlement_seen_order: deque[str] = deque()
         self._settlement_sources: dict[str, str] = {}
         self._settlement_seen_max = 5000
+        self.max_quote_batch = 0
 
     async def connect(self) -> None:
         """Connect to MakerStream and optional CometBFT settlement stream."""
@@ -1046,8 +1047,14 @@ class MakerStreamClient(BaseStreamClient):
                     logger.debug(f"Quote ACK: RFQ#{ack.rfq_id} status={ack.status}")
                     await self._message_queue.put(("quote_ack", ack))
 
+                elif msg_type == "quote_ack_batch":
+                    results = list(response.quote_results)
+                    logger.debug("Quote batch ACK: %d result(s)", len(results))
+                    await self._message_queue.put(("quote_ack_batch", results))
+
                 elif msg_type == "challenge":
                     challenge = response.challenge
+                    self.max_quote_batch = int(challenge.max_quote_batch)
                     if (
                         not self._auth_private_key
                         or not self._maker_address
@@ -1131,6 +1138,67 @@ class MakerStreamClient(BaseStreamClient):
         Raises:
             IndexerValidationError: If server returns an error
         """
+        quote = self._build_quote(quote_data)
+        msg = MakerStreamStreamingRequest(message_type="quote", quote=quote)
+
+        logger.info(f"Sending quote: RFQ#{quote.rfq_id} price={quote.price}")
+        await self._send_raw(encode_grpc_message(msg))
+
+        if wait_for_response:
+            return await self._wait_for_quote_response(quote.rfq_id, response_timeout)
+        return None
+
+    async def send_quote_batch(
+        self,
+        quotes_data: list[dict],
+        wait_for_response: bool = False,
+        response_timeout: float = 2.0,
+    ) -> Optional[list[dict]]:
+        """Send several quotes in one `quote_batch` message.
+
+        Each quote is signed and built exactly like a single quote. The
+        server answers with one `quote_ack_batch` carrying one result per
+        quote, in the order sent; quotes in a batch succeed or fail on their
+        own. Only available when the challenge advertised `max_quote_batch`
+        (exposed as `self.max_quote_batch` once the stream is open; `0` means
+        batching is not enabled for this maker, so use `send_quote`).
+
+        Args:
+            quotes_data: Quote parameters, same dict shape as `send_quote`
+            wait_for_response: If True, wait for the batch ACK or an error
+            response_timeout: Timeout for waiting for response
+
+        Returns:
+            One dict per quote if wait_for_response=True, None otherwise
+
+        Raises:
+            ValueError: If the batch is empty, batching is not enabled, or the
+                batch is larger than `max_quote_batch`
+            IndexerValidationError: If the server rejects the whole message
+        """
+        if not quotes_data:
+            raise ValueError("quote batch must contain at least one quote")
+        if not self.max_quote_batch:
+            raise ValueError("server did not advertise max_quote_batch; send single quotes")
+        if len(quotes_data) > self.max_quote_batch:
+            raise ValueError(
+                f"quote batch of {len(quotes_data)} exceeds max_quote_batch={self.max_quote_batch}"
+            )
+
+        msg = MakerStreamStreamingRequest(
+            message_type="quote_batch",
+            quotes=[self._build_quote(quote_data) for quote_data in quotes_data],
+        )
+
+        logger.info("Sending quote batch: %d quote(s)", len(msg.quotes))
+        await self._send_raw(encode_grpc_message(msg))
+
+        if wait_for_response:
+            return await self._wait_for_quote_batch_response(response_timeout)
+        return None
+
+    def _build_quote(self, quote_data: dict) -> RFQQuoteType:
+        """Build the wire quote from the dict accepted by send_quote."""
         taker_direction = quote_data.get("taker_direction", quote_data.get("direction", ""))
         if taker_direction in (0, "0"):
             taker_direction = "long"
@@ -1174,17 +1242,42 @@ class MakerStreamClient(BaseStreamClient):
         if min_fill_quantity is not None:
             quote_kwargs["min_fill_quantity"] = str(min_fill_quantity)
 
-        quote = RFQQuoteType(**quote_kwargs)
+        return RFQQuoteType(**quote_kwargs)
 
-        msg = MakerStreamStreamingRequest(message_type="quote", quote=quote)
-        
-        logger.info(f"Sending quote: RFQ#{quote.rfq_id} price={quote.price}")
-        await self._send_raw(encode_grpc_message(msg))
-        
-        if wait_for_response:
-            return await self._wait_for_quote_response(quote.rfq_id, response_timeout)
-        return None
-    
+    async def _wait_for_quote_batch_response(self, timeout: float) -> list[dict]:
+        """Wait for the quote_ack_batch (or a whole-message error) of a batch."""
+        start = time.monotonic()
+        while (remaining := timeout - (time.monotonic() - start)) > 0:
+            try:
+                msg_type, data = await asyncio.wait_for(self._message_queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+
+            if msg_type == "quote_ack_batch":
+                return [self._quote_batch_result_to_dict(result) for result in data]
+
+            if msg_type == "error":
+                error_msg = _format_stream_error(data)
+                logger.warning(f"Quote batch error received: {error_msg}")
+                raise IndexerValidationError(error_msg)
+
+            await self._message_queue.put((msg_type, data))
+            await asyncio.sleep(0.01)
+
+        logger.warning(f"No response received for quote batch within {timeout}s (no ACK, no error)")
+        return []
+
+    def _quote_batch_result_to_dict(self, result) -> dict:
+        """Convert one QuoteBatchResult to a dict."""
+        return {
+            "rfq_id": result.rfq_id,
+            "unique_rfq_id": result.unique_rfq_id,
+            "status": result.status,
+            "taker": result.taker,
+            "error_code": result.error.code,
+            "error": result.error.message_,
+        }
+
     async def _wait_for_quote_response(self, rfq_id: int, timeout: float) -> dict:
         """Wait for ACK or error response after sending a quote."""
         start = time.monotonic()

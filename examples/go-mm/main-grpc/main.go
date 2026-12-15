@@ -12,8 +12,11 @@
  * 1. MM connects to gRPC MakerStream with maker metadata
  * 2. MM receives RFQ requests from the stream
  * 3. MM builds and signs quotes (v2 EIP-712 — see signQuoteV2 below)
- * 4. MM sends quotes back via the same stream with sign_mode="v2"
- * 5. MM receives quote_ack, quote_update, settlement_update events
+ * 4. MM sends quotes back via the same stream with sign_mode="v2": all the
+ *    quotes for a request in one quote_batch message when the challenge
+ *    advertised max_quote_batch, one quote message per quote otherwise
+ * 5. MM receives quote_ack / quote_ack_batch, quote_update, settlement_update
+ *    events
  *
  * Prerequisites:
  *   Generate Go proto code first — see go-mm/proto/generate.sh
@@ -29,6 +32,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -280,9 +284,7 @@ func signMakerChallengeV2(in signMakerChallengeInput) (string, error) {
 	return hexutil.Encode(sig), nil
 }
 
-func sendQuote(
-	sendMu *sync.Mutex,
-	stream pb.InjectiveRfqRPC_MakerStreamClient,
+func buildQuote(
 	req *pb.RFQRequestType,
 	price float64,
 	makerAddr string,
@@ -290,7 +292,7 @@ func sendQuote(
 	chainID string,
 	contractAddr string,
 	evmChainID uint64,
-) error {
+) (*pb.RFQQuoteType, error) {
 	expiryMs := uint64(time.Now().Add(20 * time.Second).UnixMilli())
 	priceStr := fmt.Sprintf("%.1f", price)
 
@@ -314,10 +316,10 @@ func sendQuote(
 		MinFillQuantity:      "",
 	})
 	if err != nil {
-		return fmt.Errorf("sign error: %w", err)
+		return nil, fmt.Errorf("sign error: %w", err)
 	}
 
-	quote := &pb.RFQQuoteType{
+	return &pb.RFQQuoteType{
 		ChainId:         chainID,
 		ContractAddress: contractAddr,
 		RfqId:           req.RfqId,
@@ -332,15 +334,39 @@ func sendQuote(
 		Signature:       sig,
 		SignMode:        "v2", // required by indexer
 		EvmChainId:      evmChainID,
-	}
+	}, nil
+}
 
-	fmt.Printf("\n📤 Sending quote (price=%s)\n", priceStr)
+// sendQuotes sends the quotes in quote_batch messages of up to maxQuoteBatch
+// quotes each. maxQuoteBatch comes from the auth challenge: 0 means the server
+// did not enable batching for this maker, so every quote goes in its own quote
+// message. Each quote is signed on its own either way.
+func sendQuotes(
+	sendMu *sync.Mutex,
+	stream pb.InjectiveRfqRPC_MakerStreamClient,
+	quotes []*pb.RFQQuoteType,
+	maxQuoteBatch int,
+) error {
 	sendMu.Lock()
 	defer sendMu.Unlock()
-	return stream.Send(&pb.MakerStreamStreamingRequest{
-		MessageType: "quote",
-		Quote:       quote,
-	})
+
+	if maxQuoteBatch == 0 || len(quotes) < 2 {
+		for _, quote := range quotes {
+			fmt.Printf("\n📤 Sending quote (price=%s)\n", quote.Price)
+			if err := stream.Send(&pb.MakerStreamStreamingRequest{MessageType: "quote", Quote: quote}); err != nil {
+				return fmt.Errorf("send quote: %w", err)
+			}
+		}
+		return nil
+	}
+
+	for batch := range slices.Chunk(quotes, maxQuoteBatch) {
+		fmt.Printf("\n📤 Sending quote batch (%d quotes)\n", len(batch))
+		if err := stream.Send(&pb.MakerStreamStreamingRequest{MessageType: "quote_batch", Quotes: batch}); err != nil {
+			return fmt.Errorf("send quote batch: %w", err)
+		}
+	}
+	return nil
 }
 
 func main() {
@@ -476,6 +502,7 @@ func main() {
 	fmt.Println()
 
 	settlementSeen := queue.NewFIFOSet(5000)
+	maxQuoteBatch := 0
 
 	// Read loop
 	for {
@@ -496,6 +523,8 @@ func main() {
 			fmt.Printf("\n🔒 RFQ auth challenge nonce: %s\n", cha.GetNonce())
 			fmt.Printf("🔒 RFQ auth challenge expires at: %d\n", cha.GetExpiresAt())
 			fmt.Printf("🔒 RFQ auth challenge chain ID: %d\n", cha.GetEvmChainId())
+			maxQuoteBatch = int(cha.GetMaxQuoteBatch())
+			fmt.Printf("📦 Max quotes per quote_batch: %d (0 = batching not enabled)\n", maxQuoteBatch)
 			fmt.Println("🔐 Signing and sending auth response...")
 
 			sig, err := signMakerChallengeV2(signMakerChallengeInput{
@@ -529,15 +558,33 @@ func main() {
 			fmt.Printf("   direction=%s margin=%s qty=%s\n", req.Direction, req.Margin, req.Quantity)
 
 			// Demo pricing ladder
+			quotes := make([]*pb.RFQQuoteType, 0, 3)
 			for _, p := range []float64{1.3, 1.4, 1.5} {
-				if err := sendQuote(&sendMu, stream, req, p, makerAddr, mmPK, chainID, contractAddr, evmChainID); err != nil {
-					log.Printf("sendQuote error: %v", err)
+				quote, err := buildQuote(req, p, makerAddr, mmPK, chainID, contractAddr, evmChainID)
+				if err != nil {
+					log.Printf("buildQuote error: %v", err)
+					continue
 				}
+				quotes = append(quotes, quote)
+			}
+			if err := sendQuotes(&sendMu, stream, quotes, maxQuoteBatch); err != nil {
+				log.Printf("sendQuotes error: %v", err)
 			}
 
 		case "quote_ack":
 			ack := resp.QuoteAck
 			fmt.Printf("📬 Quote ACK: rfq_id=%d status=%s\n", ack.RfqId, ack.Status)
+
+		case "quote_ack_batch":
+			// One result per quote, in the order sent. Quotes pass or fail on their own.
+			for _, result := range resp.QuoteResults {
+				if result.GetStatus() != "success" {
+					fmt.Printf("❌ Quote batch result: rfq_id=%d status=%s %s: %s\n",
+						result.GetRfqId(), result.GetStatus(), result.GetError().GetCode(), result.GetError().GetMessage_())
+					continue
+				}
+				fmt.Printf("📬 Quote batch result: rfq_id=%d status=%s\n", result.GetRfqId(), result.GetStatus())
+			}
 
 		case "quote_update":
 			qu := resp.ProcessedQuote
