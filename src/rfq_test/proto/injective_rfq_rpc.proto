@@ -604,8 +604,8 @@ message MakerAuth {
 }
 
 message MakerStreamResponse {
-  // Type: 'request', 'quote_ack', 'quote_ack_batch', 'quote_update',
-  // 'settlement_update', 'error', 'pong', 'challenge'
+  // Type: 'request', 'request_batch', 'quote_ack', 'quote_ack_batch',
+  // 'quote_update', 'settlement_update', 'error', 'pong', 'challenge'
   string message_type = 1;
   // RFQ request from taker
   RFQRequestType request = 2;
@@ -622,6 +622,10 @@ message MakerStreamResponse {
   // Per-quote results for message_type 'quote_ack_batch', in the same order as
   // the submitted batch
   repeated QuoteBatchResult quote_results = 8;
+  // RFQ requests from takers delivered together, for message_type
+  // 'request_batch'. Only sent when the maker set accept_request_batch and the
+  // challenge advertised max_request_batch
+  repeated RFQRequestType requests = 9;
 }
 message QuoteStreamAck {
   // RFQ ID
@@ -704,6 +708,10 @@ message MakerChallenge {
   // Largest quote_batch the server accepts on this stream. Absent or 0 means
   // batching is not enabled for this maker and quote_batch must not be sent
   uint32 max_quote_batch = 4;
+  // Largest request_batch the server sends on this stream. Only set when the
+  // maker sent accept_request_batch. Absent or 0 means request batching is not
+  // enabled for this stream and only single request messages are sent
+  uint32 max_request_batch = 5;
 }
 // Outcome of one quote within a quote_batch submission
 message QuoteBatchResult {

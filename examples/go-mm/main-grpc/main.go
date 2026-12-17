@@ -9,8 +9,11 @@
  *
  * Flow:
  * 0. MM has already granted permissions to RFQ contract (see setup/setup.go)
- * 1. MM connects to gRPC MakerStream with maker metadata
- * 2. MM receives RFQ requests from the stream
+ * 1. MM connects to gRPC MakerStream with maker metadata, including
+ *    accept_request_batch so the server may deliver several requests at once
+ * 2. MM receives RFQ requests from the stream: one per request message, or
+ *    several in a request_batch message when the challenge advertised
+ *    max_request_batch
  * 3. MM builds and signs quotes (v2 EIP-712 — see signQuoteV2 below)
  * 4. MM sends quotes back via the same stream with sign_mode="v2": all the
  *    quotes for a request in one quote_batch message when the challenge
@@ -431,6 +434,7 @@ func main() {
 		"maker_address", makerAddr,
 		"subscribe_to_quotes_updates", "true",
 		"subscribe_to_settlement_updates", "true",
+		"accept_request_batch", "true",
 	))
 
 	stream, err := client.MakerStream(ctx)
@@ -525,6 +529,7 @@ func main() {
 			fmt.Printf("🔒 RFQ auth challenge chain ID: %d\n", cha.GetEvmChainId())
 			maxQuoteBatch = int(cha.GetMaxQuoteBatch())
 			fmt.Printf("📦 Max quotes per quote_batch: %d (0 = batching not enabled)\n", maxQuoteBatch)
+			fmt.Printf("📦 Max requests per request_batch: %d (0 = request batching not enabled)\n", cha.GetMaxRequestBatch())
 			fmt.Println("🔐 Signing and sending auth response...")
 
 			sig, err := signMakerChallengeV2(signMakerChallengeInput{
@@ -552,23 +557,30 @@ func main() {
 			}
 			sendMu.Unlock()
 
-		case "request":
-			req := resp.Request
-			fmt.Printf("\n📩 RFQ request: RFQ#%d market=%s\n", req.RfqId, req.MarketId)
-			fmt.Printf("   direction=%s margin=%s qty=%s\n", req.Direction, req.Margin, req.Quantity)
-
-			// Demo pricing ladder
-			quotes := make([]*pb.RFQQuoteType, 0, 3)
-			for _, p := range []float64{1.3, 1.4, 1.5} {
-				quote, err := buildQuote(req, p, makerAddr, mmPK, chainID, contractAddr, evmChainID)
-				if err != nil {
-					log.Printf("buildQuote error: %v", err)
-					continue
-				}
-				quotes = append(quotes, quote)
+		case "request", "request_batch":
+			// A request_batch carries several requests. Each one is independent
+			// and is quoted exactly like a single request.
+			requests := resp.Requests
+			if resp.MessageType == "request" {
+				requests = []*pb.RFQRequestType{resp.Request}
 			}
-			if err := sendQuotes(&sendMu, stream, quotes, maxQuoteBatch); err != nil {
-				log.Printf("sendQuotes error: %v", err)
+			for _, req := range requests {
+				fmt.Printf("\n📩 RFQ request: RFQ#%d market=%s\n", req.RfqId, req.MarketId)
+				fmt.Printf("   direction=%s margin=%s qty=%s\n", req.Direction, req.Margin, req.Quantity)
+
+				// Demo pricing ladder
+				quotes := make([]*pb.RFQQuoteType, 0, 3)
+				for _, p := range []float64{1.3, 1.4, 1.5} {
+					quote, err := buildQuote(req, p, makerAddr, mmPK, chainID, contractAddr, evmChainID)
+					if err != nil {
+						log.Printf("buildQuote error: %v", err)
+						continue
+					}
+					quotes = append(quotes, quote)
+				}
+				if err := sendQuotes(&sendMu, stream, quotes, maxQuoteBatch); err != nil {
+					log.Printf("sendQuotes error: %v", err)
+				}
 			}
 
 		case "quote_ack":

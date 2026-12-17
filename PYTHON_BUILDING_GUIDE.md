@@ -422,6 +422,7 @@ message MakerChallenge {
   uint64 evm_chain_id  = 2;
   sint64 expires_at    = 3;    // unix milliseconds
   uint32 max_quote_batch = 4;  // set when quote batching is enabled for this maker
+  uint32 max_request_batch = 5;  // set when the maker asked for request batching and it is enabled
 }
 
 // maker → indexer, sent once in response to MakerChallenge
@@ -603,6 +604,7 @@ Append `/TakerStream` or `/MakerStream` to the base URL.
 - **Quote status meaning:** In `quote_update`, `status="accepted"` means the quote was used; `status="rejected"` means it was considered but not used.
 - **Executed fields:** In `quote_update`, `executed_quantity` and `executed_margin` are the actually filled amount and margin for that quote.
 - **Send many quotes at once:** When the challenge advertises `max_quote_batch`, several quotes can go in one `quote_batch` message. See [Quote Batching](#quote-batching-quote_batch).
+- **Receive many requests at once:** Set the `accept_request_batch: true` header to let the indexer deliver several requests in one `request_batch` message. See [Request Batching](#request-batching-request_batch).
 - **Send:** Quotes as `RFQQuoteType` with fields: `chain_id` (Cosmos string), `contract_address`, `market_id`, `rfq_id`, `taker_direction`, `margin`, `quantity`, `price`, `expiry`, `maker`, `taker`, `signature`, `sign_mode`, and `evm_chain_id` (EIP-712 numeric chain ID)
 
 ### Proto Field Order (Quote)
@@ -704,6 +706,40 @@ for result in response.quote_results:
 ```
 
 With the `rfq_test` package the same thing is `MakerStreamClient.max_quote_batch` and `await client.send_quote_batch(quotes, wait_for_response=True)`. The same flow in other languages: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
+
+### Request Batching (`request_batch`)
+
+Instead of one stream message per RFQ request, the indexer can deliver several requests in one message. It does so when several requests are waiting for your maker at the same moment. It is optional and off unless you ask for it.
+
+**1. Ask for it when connecting.** Add the header `accept_request_batch: true` next to `maker_address`. A maker that does not send it keeps receiving one `request` message per request.
+
+**2. Check that it is enabled for you.** The `MakerChallenge` carries `max_request_batch` when you sent the header and request batching is enabled for your maker address. Absent or `0` means this stream only gets single `request` messages. Read the value on every connect; do not hard-code it.
+
+**3. Handle both message types.**
+
+```
+message MakerStreamResponse {
+  string message_type              = 1;   // "request" or "request_batch"
+  RFQRequestType request           = 2;   // set for "request"
+  ...
+  repeated RFQRequestType requests = 9;   // set for "request_batch": 2..max_request_batch requests
+}
+```
+
+With batching on, a single waiting request still arrives as a plain `request`. Every entry of `requests` is a normal `RFQRequestType` with its own `rfq_id`, taker, market and expiry: quote each one on its own. There is nothing to acknowledge, and quotes go back as `quote` or `quote_batch` exactly as before.
+
+```python
+metadata = [("maker_address", maker_addr), ("accept_request_batch", "true")]
+
+# on each stream message
+if response.message_type == "request":
+    handle_request(response.request)
+elif response.message_type == "request_batch":
+    for request in response.requests:
+        handle_request(request)
+```
+
+With the `rfq_test` package this is `MakerStreamClient(..., accept_request_batch=True)`: batched requests are delivered one by one through `requests()` and `wait_for_request()`, and the limit is exposed as `MakerStreamClient.max_request_batch`. The same flow in other languages: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
 
 ---
 
@@ -1074,6 +1110,7 @@ if code != 0:
 | **Contract** | FPDecimal strings; worst_price within 10% of mark; prices quantized to `min_price_tick_size` before signing; check `tx_response.code` | Use 1e6 integers; ignore tick sizes; sign then quantize; assume tx success from hash only |
 | **Errors** | Check `code == 0`; read `rawLog` on failure; treat signing-mode validation errors as missing or unsupported `sign_mode` in your client | Assume success from tx hash |
 | **Quote batching** | Read `max_quote_batch` from the challenge; send up to that many quotes in one `quote_batch`; read every result in `quote_ack_batch` | Send `quote_batch` when the challenge did not advertise it; assume the whole batch succeeded |
+| **Request batching** | Send `accept_request_batch: true`; handle both `request` and `request_batch`; quote each request in a batch on its own | Send the header without handling `request_batch`; assume a batch shares one taker, market or expiry |
 | **Timing** | Measure ACK, collection, quote TTL, confirmation, and expiry-vs-block deltas | Guess why a bad quote filled without comparing expiry timestamps to block time |
 | **Conditional Orders** | Use `sign_conditional_order_v2`; `margin="0"` for reduce-only; track `epoch` / `lane_version`; pass `sign_mode="v2"` + `evm_chain_id` (default) on TakerStream + REST; sign the same `unfilled_action` you send on the wire | Flat trigger fields; non-zero margin; reuse stale `epoch`/`lane_version` after cancel; mismatch `unfilled_action` between sign and send |
 
