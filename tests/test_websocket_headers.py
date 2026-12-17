@@ -27,6 +27,7 @@ from rfq_test.proto.injective_rfq_rpc_pb2 import (
     MakerStreamStreamingRequest,
     QuoteBatchResult,
     RFQExpiryType as PbRFQExpiryType,
+    RFQRequestType as PbRFQRequestType,
     RFQSettlementMakerUpdate as PbRFQSettlementMakerUpdate,
     RFQSettlementQuote as PbRFQSettlementQuote,
     StreamError as PbStreamError,
@@ -436,11 +437,62 @@ async def test_quote_batch_wait_reports_no_response_and_whole_batch_refusal():
 async def test_maker_stream_connect_forgets_previous_quote_batch_limit():
     client = MakerStreamClient("wss://example.test/injective_rfq_rpc.InjectiveRfqRPC")
     client.max_quote_batch = 64
+    client.max_request_batch = 64
 
     with patch("rfq_test.clients.websocket.BaseStreamClient.connect", new=AsyncMock()):
         await client.connect()
 
     assert client.max_quote_batch == 0
+    assert client.max_request_batch == 0
+
+
+@pytest.mark.asyncio
+async def test_maker_stream_opts_in_to_request_batches_and_delivers_them_as_requests():
+    fake_ws = FakeWebSocket()
+    connect_mock = AsyncMock(return_value=fake_ws)
+
+    with patch("rfq_test.clients.websocket.websockets.connect", connect_mock), patch(
+        "rfq_test.clients.websocket.asyncio.create_task",
+        side_effect=lambda coro: DummyTask(coro),
+    ):
+        client = MakerStreamClient(
+            "wss://example.test/injective_rfq_rpc.InjectiveRfqRPC",
+            maker_address="inj1maker",
+            accept_request_batch=True,
+        )
+        await client.connect()
+
+    assert connect_mock.await_args.kwargs["additional_headers"] == {
+        "maker_address": "inj1maker",
+        "accept_request_batch": "true",
+    }
+
+    challenge = MakerChallenge(nonce="0x" + "22" * 32, evm_chain_id=1439, expires_at=1, max_request_batch=64)
+    client._ws = SimpleNamespace(
+        recv=AsyncMock(
+            side_effect=[
+                encode_grpc_message(MakerStreamResponse(message_type="challenge", challenge=challenge)),
+                encode_grpc_message(MakerStreamResponse(message_type="request", request=PbRFQRequestType(rfq_id=1))),
+                encode_grpc_message(
+                    MakerStreamResponse(
+                        message_type="request_batch",
+                        requests=[PbRFQRequestType(rfq_id=2), PbRFQRequestType(rfq_id=3)],
+                    )
+                ),
+                asyncio.CancelledError(),
+            ]
+        ),
+        send=AsyncMock(),
+    )
+
+    await client._receive_loop()
+
+    assert client.max_request_batch == 64
+    assert await client.get_next_event() == ("challenge", challenge)
+    events = [await client.get_next_event() for _ in range(3)]
+    assert [event[0] for event in events] == ["request", "request", "request"]
+    assert [event[1].rfq_id for event in events] == [1, 2, 3]
+    assert await client.get_next_event(timeout=0.01) is None
 
 
 @pytest.mark.asyncio
@@ -471,6 +523,7 @@ async def test_market_maker_passes_wallet_address_to_stream_client():
         auth_evm_chain_id=1776,
         auth_contract_address="inj1contract",
         comet_bft_endpoint="http://comet.test",
+        accept_request_batch=False,
     )
     stream_client.connect.assert_awaited_once()
 

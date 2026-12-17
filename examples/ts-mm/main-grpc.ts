@@ -9,8 +9,11 @@
  *
  * Flow:
  * 0. MM has already granted permissions to RFQ contract (see setup.ts)
- * 1. MM connects to gRPC MakerStream with maker metadata
- * 2. MM receives RFQ requests from the stream
+ * 1. MM connects to gRPC MakerStream with maker metadata, including
+ *    accept_request_batch so the server may deliver several requests at once
+ * 2. MM receives RFQ requests from the stream: one per request message, or
+ *    several in a request_batch message when the challenge advertised
+ *    max_request_batch
  * 3. MM builds and signs quotes (v2 EIP-712, see signQuoteV2 in eip712.ts)
  * 4. MM sends quotes back via the same stream with sign_mode="v2": all the
  *    quotes for a request in one quote_batch message when the challenge
@@ -198,6 +201,7 @@ function main() {
   metadata.set("maker_address", MAKER_ADDRESS);
   metadata.set("subscribe_to_quotes_updates", "true");
   metadata.set("subscribe_to_settlement_updates", "true");
+  metadata.set("accept_request_batch", "true");
 
   console.log("🔌 Connecting to gRPC MakerStream...");
   console.log(`   Endpoint: ${GRPC_ENDPOINT}`);
@@ -229,6 +233,9 @@ function main() {
       console.log(`🔒 RFQ auth challenge chain ID: ${cha.evm_chain_id}`);
       maxQuoteBatch = Number(cha.max_quote_batch ?? 0);
       console.log(`📦 Max quotes per quote_batch: ${maxQuoteBatch} (0 = batching not enabled)`);
+      console.log(
+        `📦 Max requests per request_batch: ${Number(cha.max_request_batch ?? 0)} (0 = request batching not enabled)`
+      );
       console.log("🔐 Signing and sending auth response...");
 
       const signature = signMakerChallengeV2({
@@ -247,16 +254,20 @@ function main() {
           signature,
         },
       });
-    } else if (msgType === "request") {
-      const req = response.request;
-      console.log(`\n📩 RFQ request: RFQ#${req.rfq_id} market=${req.market_id}`);
-      console.log(
-        `   direction=${req.direction} margin=${req.margin} qty=${req.quantity}`
-      );
+    } else if (msgType === "request" || msgType === "request_batch") {
+      // A request_batch carries several requests. Each one is independent and
+      // is quoted exactly like a single request.
+      const requests = msgType === "request" ? [response.request] : response.requests || [];
+      for (const req of requests) {
+        console.log(`\n📩 RFQ request: RFQ#${req.rfq_id} market=${req.market_id}`);
+        console.log(
+          `   direction=${req.direction} margin=${req.margin} qty=${req.quantity}`
+        );
 
-      // Demo pricing ladder
-      const prices = [1.3, 1.4, 1.5];
-      sendQuotes(stream, prices.map((p) => buildQuote(req, p)));
+        // Demo pricing ladder
+        const prices = [1.3, 1.4, 1.5];
+        sendQuotes(stream, prices.map((p) => buildQuote(req, p)));
+      }
     } else if (msgType === "quote_ack_batch") {
       // One result per quote, in the order sent. Quotes pass or fail on their own.
       for (const r of response.quote_results || []) {
