@@ -12,12 +12,12 @@ including stream authentication.
 | Directory | Language | Role | Transport | Description |
 |-----------|----------|------|-----------|-------------|
 | `ts-mm/main.ts` | TypeScript | Market Maker | WebSocket | MM quote streaming via WebSocket |
-| `ts-mm/main-grpc.ts` | TypeScript | Market Maker | gRPC | MM quote streaming via gRPC MakerStream; sends a `quote_batch` when the server enables it |
+| `ts-mm/main-grpc.ts` | TypeScript | Market Maker | gRPC | MM quote streaming via gRPC MakerStream; accepts `request_batch` and sends a `quote_batch` when the server enables them |
 | `ts-retail/main.ts` | TypeScript | Retail (Taker) | WebSocket | RFQ request, quote aggregation, on-chain acceptance |
 | `ts-retail/main-grpc.ts` | TypeScript | Retail (Taker) | gRPC | Authenticated TakerStream, RFQ request, quote aggregation, on-chain acceptance |
 | `ts-retail/pricer.ts` | TypeScript | Any | gRPC | Indicative prices from the public rfq-pricer API (no keys) |
 | `go-mm/main/main.go` | Go | Market Maker | WebSocket | MM quote streaming via WebSocket |
-| `go-mm/main-grpc/main.go` | Go | Market Maker | gRPC | MM quote streaming via gRPC MakerStream; sends a `quote_batch` when the server enables it |
+| `go-mm/main-grpc/main.go` | Go | Market Maker | gRPC | MM quote streaming via gRPC MakerStream; accepts `request_batch` and sends a `quote_batch` when the server enables them |
 | `go-mm/taker-auth/main.go` | Go | Retail (Taker) | gRPC | TakerStream v1 auth-handshake probe (no RFQ or transaction) |
 | `go-mm/pricer/main.go` | Go | Any | gRPC | Indicative prices from the public rfq-pricer API (no keys) |
 | `python-mm/main.py` | Python | Market Maker | WebSocket/gRPC-web | MM quote streaming via authenticated MakerStream |

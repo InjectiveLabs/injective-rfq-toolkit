@@ -858,6 +858,7 @@ class MakerStreamClient(BaseStreamClient):
         settlement_contract_address: Optional[str] = None,
         timeout: float = 10.0,
         market_ids: Optional[list[str]] = None,
+        accept_request_batch: bool = False,
     ):
         """Initialize Maker stream client.
 
@@ -875,12 +876,17 @@ class MakerStreamClient(BaseStreamClient):
             timeout: Default timeout for operations
             market_ids: Only receive RFQ requests for these market IDs. An empty
                 list subscribes to all markets.
+            accept_request_batch: Tell the server this client understands
+                `request_batch` messages. The server only batches when it also
+                advertises `max_request_batch` in the challenge. Batched
+                requests are delivered one by one, exactly like single ones.
         """
         super().__init__(base_url, timeout=timeout)
         self._maker_address = maker_address
         self._market_ids = tuple(market_ids or ())
         self._subscribe_to_quotes_updates = subscribe_to_quotes_updates
         self._subscribe_to_settlement_updates = subscribe_to_settlement_updates
+        self._accept_request_batch = accept_request_batch
         self._auth_private_key = auth_private_key
         self._auth_evm_chain_id = auth_evm_chain_id
         self._auth_contract_address = auth_contract_address
@@ -895,12 +901,14 @@ class MakerStreamClient(BaseStreamClient):
         self._settlement_sources: dict[str, str] = {}
         self._settlement_seen_max = 5000
         self.max_quote_batch = 0
+        self.max_request_batch = 0
 
     async def connect(self) -> None:
         """Connect to MakerStream and optional CometBFT settlement stream."""
-        # The limit belongs to one connection: batching stays off until this
+        # The limits belong to one connection: batching stays off until this
         # connection's challenge advertises it.
         self.max_quote_batch = 0
+        self.max_request_batch = 0
         await super().connect()
         self._start_chain_settlement_stream()
 
@@ -929,6 +937,8 @@ class MakerStreamClient(BaseStreamClient):
             headers["subscribe_to_quotes_updates"] = "true"
         if self._subscribe_to_settlement_updates:
             headers["subscribe_to_settlement_updates"] = "true"
+        if self._accept_request_batch:
+            headers["accept_request_batch"] = "true"
         if self._market_ids:
             return [
                 *headers.items(),
@@ -1059,7 +1069,12 @@ class MakerStreamClient(BaseStreamClient):
                     request = response.request
                     logger.info(f"Received request: RFQ#{request.rfq_id} {request.direction} qty={request.quantity}")
                     await self._message_queue.put(("request", request))
-                
+
+                elif msg_type == "request_batch":
+                    logger.info("Received request batch: %d request(s)", len(response.requests))
+                    for request in response.requests:
+                        await self._message_queue.put(("request", request))
+
                 elif msg_type == "quote_ack":
                     ack = response.quote_ack
                     logger.debug(f"Quote ACK: RFQ#{ack.rfq_id} status={ack.status}")
@@ -1073,6 +1088,7 @@ class MakerStreamClient(BaseStreamClient):
                 elif msg_type == "challenge":
                     challenge = response.challenge
                     self.max_quote_batch = int(challenge.max_quote_batch)
+                    self.max_request_batch = int(challenge.max_request_batch)
                     if (
                         not self._auth_private_key
                         or not self._maker_address

@@ -37,6 +37,7 @@ class MarketMaker:
         subscribe_to_quotes_updates: bool = False,
         subscribe_to_settlement_updates: bool = False,
         comet_bft_endpoint: Optional[str] = None,
+        accept_request_batch: bool = False,
     ):
         self.wallet = wallet
         self.ws_url = ws_url
@@ -48,6 +49,7 @@ class MarketMaker:
         self.subscribe_to_quotes_updates = subscribe_to_quotes_updates
         self.subscribe_to_settlement_updates = subscribe_to_settlement_updates
         self.comet_bft_endpoint = comet_bft_endpoint
+        self.accept_request_batch = accept_request_batch
         self._ws_client: Optional[MakerStreamClient] = None
     
     @property
@@ -66,6 +68,7 @@ class MarketMaker:
             auth_evm_chain_id=self.evm_chain_id,
             auth_contract_address=self.contract_address,
             comet_bft_endpoint=self.comet_bft_endpoint,
+            accept_request_batch=self.accept_request_batch,
         )
         await self._ws_client.connect()
     

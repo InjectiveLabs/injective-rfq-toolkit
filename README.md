@@ -57,6 +57,7 @@ tests/                       # pytest suite — smoke / functional / contract / 
 |---|---|---|
 | **MakerStream WS subscribe + auth handshake** | `clients.websocket.MakerStreamClient` | Auto-signs `MakerChallenge` when given `auth_private_key` + `auth_evm_chain_id` + `auth_contract_address` |
 | **Quote batching (many quotes in one message)** | `clients.websocket.MakerStreamClient.send_quote_batch` | `quote_batch` in, one `quote_ack_batch` with a result per quote out; limit comes from `max_quote_batch` in the challenge |
+| **Request batching (many requests in one message)** | `clients.websocket.MakerStreamClient(accept_request_batch=True)` | Opt in with the `accept_request_batch` header; `request_batch` messages are delivered as ordinary requests; limit comes from `max_request_batch` in the challenge |
 | **TakerStream WS request + ACK + quote collection** | `clients.websocket.TakerStreamClient` | `send_request`, `wait_for_ack`, `collect_quotes`, `send_conditional_order` |
 | **Quote signing (EIP-712 v2)** | `crypto.eip712.sign_quote_v2` | 16-field digest including `evmChainId` first; byte-compatible with the Rust contract |
 | **Conditional-order signing (TP/SL)** | `crypto.eip712.sign_conditional_order_v2` | 19-field `SignedTakerIntent` digest; supports both blind and taker-bound paths |
@@ -194,6 +195,7 @@ The RFQ Indexer uses **gRPC-web over WebSocket** with protobuf framing. Two stre
 - **Wire-required fields:** every quote and conditional-order create carries `sign_mode="v2"` and `evm_chain_id` (`1439` testnet, `1776` mainnet). Missing or empty values are rejected. Keep `chain_id` as the Cosmos string (`injective-888` / `injective-1`); do not put `1439` or `1776` in `chain_id`.
 - **MakerStream auth handshake:** the first server message after a maker connects is a `MakerChallenge`. Sign the `StreamAuthChallenge` typed-data and reply with `MakerAuth{evm_chain_id, signature}`. `MakerStreamClient` does this for you when you pass `auth_private_key` + `auth_evm_chain_id` + `auth_contract_address`. Standalone implementations in `examples/{python,go,ts}-mm/main-grpc.*`. Full protocol: [PYTHON_BUILDING_GUIDE.md § MakerStream Auth Handshake](PYTHON_BUILDING_GUIDE.md#makerstream-auth-handshake).
 - **Quote batching:** when the `MakerChallenge` advertises `max_quote_batch`, a maker may send up to that many quotes in one `quote_batch` message and gets one `quote_ack_batch` back. See [Quote batching](#quote-batching).
+- **Request batching:** a maker that connects with the `accept_request_batch: true` header may receive several RFQ requests in one `request_batch` message, when the `MakerChallenge` advertises `max_request_batch`. See [Request batching](#request-batching).
 - **TakerStream auth handshake:** pass `request_address`, `auth_private_key`, and `auth_contract_address` to `TakerStreamClient`. It requests auth v1, signs the chain-independent `TakerStreamAuthChallenge(address taker,bytes32 nonce,uint64 expiresAt)`, replies with `TakerAuth{signature}`, and exposes `authenticated`, `code`, `message`, and the correlating `nonce` through `wait_for_auth_result()`. The private key may belong to the taker or to an authorized Authz grantee. Authentication failure is informational and does not close the stream today, but clients should implement the handshake because that policy may become stricter. Native gRPC references: `examples/ts-retail/main-grpc.ts` and `examples/go-mm/taker-auth/main.go`.
 
 Test only the taker handshake against testnet (this does not submit an RFQ):
@@ -261,6 +263,7 @@ mm_client = MakerStreamClient(
     market_ids=[inj_usdc_market_id, btc_usdc_market_id],  # only these markets
     subscribe_to_quotes_updates=True,           # quote_update events
     subscribe_to_settlement_updates=True,       # settlement_update events
+    accept_request_batch=True,                  # allow request_batch messages
     auth_private_key=maker_private_key,         # auto-signs MakerChallenge
     auth_evm_chain_id=1439,
     auth_contract_address=contract_address,
@@ -314,6 +317,29 @@ What comes back when a batch is refused:
 | Quote queue full, or rate limit hit | `quote_ack_batch` where every result is `status="error"`, code `too_many_requests` |
 
 Wire format and a standalone example: [PYTHON_BUILDING_GUIDE.md § Quote Batching](PYTHON_BUILDING_GUIDE.md#quote-batching-quote_batch). Working bots that batch when the server allows it and fall back to single quotes otherwise: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
+
+### Request batching
+
+The indexer can deliver several RFQ requests to a maker in one MakerStream message instead of one message per request. It does this when several requests are waiting for the same maker at the same moment, so a busy maker reads fewer, larger frames.
+
+```python
+async with MakerStreamClient(ws_url, maker_address=maker, auth_private_key=key,
+                             auth_evm_chain_id=1439, auth_contract_address=contract,
+                             accept_request_batch=True) as mm:
+    # mm.max_request_batch is set when the challenge arrives; 0 = not enabled on this stream
+    async for request in mm.requests(timeout=60):   # batched or not, one request at a time
+        ...
+```
+
+Rules:
+- **Opt-in per connection.** Send the `accept_request_batch: true` header when connecting. Without it nothing changes: every request arrives in its own `request` message.
+- **The challenge confirms it.** `MakerChallenge.max_request_batch` is set only when you sent the header and request batching is enabled for your maker address. Absent or `0` means this stream only gets single `request` messages.
+- **Always handle both.** With batching on, the server still sends a plain `request` when only one is waiting. A `request_batch` carries between 2 and `max_request_batch` requests in `requests`.
+- **Nothing changes per request.** Each entry is a normal `RFQRequestType` with its own `rfq_id`, taker, market and expiry. Quote each one on its own; some, all or none may be answered.
+- **Nothing to acknowledge.** There is no reply to a `request_batch`. Quotes go back as `quote` or `quote_batch` exactly as before.
+- **Not tied to quote batching.** The two features are enabled and used independently.
+
+`MakerStreamClient` unpacks a `request_batch` and delivers its requests one by one, so code built on `requests()`, `wait_for_request()` or `get_next_event()` needs no change beyond `accept_request_batch=True`. Wire format: [PYTHON_BUILDING_GUIDE.md § Request Batching](PYTHON_BUILDING_GUIDE.md#request-batching-request_batch). Standalone bots that handle both message types: `examples/ts-mm/main-grpc.ts` and `examples/go-mm/main-grpc/main.go`.
 
 ### Conditional orders (TP/SL)
 
