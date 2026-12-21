@@ -496,6 +496,47 @@ async def test_maker_stream_opts_in_to_request_batches_and_delivers_them_as_requ
 
 
 @pytest.mark.asyncio
+async def test_maker_stream_request_dicts_carry_unique_rfq_id_for_single_and_batched_requests():
+    client = MakerStreamClient("wss://example.test/injective_rfq_rpc.InjectiveRfqRPC")
+    client._connected = True
+    client._ws = SimpleNamespace(
+        recv=AsyncMock(
+            side_effect=[
+                encode_grpc_message(
+                    MakerStreamResponse(
+                        message_type="request",
+                        request=PbRFQRequestType(rfq_id=1, unique_rfq_id="inj1taker:1"),
+                    )
+                ),
+                encode_grpc_message(
+                    MakerStreamResponse(
+                        message_type="request_batch",
+                        requests=[
+                            PbRFQRequestType(rfq_id=2, unique_rfq_id="inj1taker:2"),
+                            PbRFQRequestType(rfq_id=3, unique_rfq_id="inj1taker:3"),
+                        ],
+                    )
+                ),
+                asyncio.CancelledError(),
+            ]
+        ),
+        send=AsyncMock(),
+    )
+
+    await client._receive_loop()
+
+    received = [await client.wait_for_request(timeout=1)]
+    async for request in client.requests(timeout=0.05):
+        received.append(request)
+
+    assert [(request["rfq_id"], request["unique_rfq_id"]) for request in received] == [
+        ("1", "inj1taker:1"),
+        ("2", "inj1taker:2"),
+        ("3", "inj1taker:3"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_market_maker_passes_wallet_address_to_stream_client():
     wallet = type("WalletStub", (), {"inj_address": "inj1maker", "private_key": "11" * 32})()
 

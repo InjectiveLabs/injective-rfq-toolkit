@@ -111,6 +111,8 @@ message RFQRequestType {
   uint64 transaction_time = 13;
   // Block height
   uint64 height = 14;
+  // Canonical request identity "taker:rfq_id"
+  string unique_rfq_id = 15;
 }
 
 message QuoteRequest {
